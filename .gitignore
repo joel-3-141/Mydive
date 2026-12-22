@@ -1,0 +1,9 @@
+node_modules/
+frontend/dist/
+frontend/src-tauri/target/
+backend/.venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+.vscode/
