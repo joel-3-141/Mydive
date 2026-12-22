@@ -11,8 +11,8 @@ function PillView() {
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
-    let ws: WebSocket;
-    let timer: number;
+    let ws: WebSocket | undefined;
+    let timer: number | undefined;
 
     const connect = () => {
       ws = new WebSocket(`${WS_BASE}/pill`);
@@ -35,7 +35,7 @@ function PillView() {
 
     connect();
     return () => {
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
       ws?.close();
     };
   }, []);
@@ -155,19 +155,28 @@ function OverlayView() {
     resize();
     window.addEventListener("resize", resize);
 
-    const drawShapes = (shapes: Shape[]) => {
+    const drawShapes = async (shapes: Shape[]) => {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (shapes.length === 0) return;
+
+      let ox = 0;
+      let oy = 0;
+      try {
+        [ox, oy] = await invoke<[number, number]>("get_overlay_origin");
+      } catch {
+        // fallback to (0, 0)
+      }
 
       for (const s of shapes) {
         if (s.type === "box") {
           ctx.strokeStyle = s.color || "#22c55e";
           ctx.lineWidth = 3;
-          ctx.strokeRect(s.x, s.y, s.w, s.h);
+          ctx.strokeRect(s.x - ox, s.y - oy, s.w, s.h);
         } else if (s.type === "circle") {
           ctx.beginPath();
-          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.arc(s.x - ox, s.y - oy, s.r, 0, Math.PI * 2);
           ctx.strokeStyle = s.color || "#3b82f6";
           ctx.lineWidth = 4;
           ctx.stroke();
@@ -175,16 +184,18 @@ function OverlayView() {
           ctx.font = "14px system-ui";
           const pad = 10;
           const tw = ctx.measureText(s.text).width;
+          const lx = Math.max(4, s.x - ox);
+          const ly = Math.max(4, s.y - oy);
           ctx.fillStyle = "rgba(18, 18, 22, 0.88)";
-          ctx.fillRect(s.x, s.y, tw + pad * 2, 30);
+          ctx.fillRect(lx, ly, tw + pad * 2, 30);
           ctx.fillStyle = "#ffffff";
-          ctx.fillText(s.text, s.x + pad, s.y + 20);
+          ctx.fillText(s.text, lx + pad, ly + 20);
         }
       }
     };
 
-    let ws: WebSocket;
-    let timer: number;
+    let ws: WebSocket | undefined;
+    let timer: number | undefined;
 
     const connect = () => {
       ws = new WebSocket(`${WS_BASE}/overlay`);
@@ -204,7 +215,7 @@ function OverlayView() {
     connect();
     return () => {
       window.removeEventListener("resize", resize);
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
       ws?.close();
     };
   }, []);

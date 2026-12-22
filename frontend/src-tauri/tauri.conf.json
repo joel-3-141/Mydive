@@ -23,24 +23,19 @@
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "shadow": false
+        "skipTaskbar": true
       },
       {
         "label": "overlay",
         "title": "MyDive Overlay",
         "url": "index.html?view=overlay",
+        "fullscreen": true,
         "resizable": false,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "focus": false,
-        "width": 600,
-        "height": 400,
-        "x": 120,
-        "y": 120,
-        "shadow": false
+        "focus": false
       }
     ],
     "security": {
