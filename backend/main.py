@@ -9,6 +9,7 @@ from browser import (
     ensure_chrome,
     open_url_in_chrome,
     scan_page,
+    scroll_page,
     type_page_element,
 )
 from eyes import list_apps, scan_elements
@@ -21,7 +22,7 @@ pending_action: dict | None = None
 active_task: dict | None = None
 agent_mode: str = "guide"
 task_gen: int = 0
-MAX_STEPS = 6
+MAX_STEPS = 10
 
 
 async def send_to(target: str, payload: dict):
@@ -44,6 +45,8 @@ async def update_pill(status: str):
 def elements_to_shapes(elements: list[dict], show_names: bool = True) -> list[dict]:
     shapes = []
     for el in elements:
+        if el.get("offscreen"):
+            continue
         x, y, w, h = el["x"], el["y"], el["w"], el["h"]
         shapes.append({"type": "box", "x": x, "y": y, "w": w, "h": h, "color": "#22c55e"})
         label_y = y + h + 4 if y < 34 else y - 32
@@ -54,8 +57,12 @@ def elements_to_shapes(elements: list[dict], show_names: bool = True) -> list[di
     return shapes
 
 
-async def scan_all(app_filter: str | None = None, query: str | None = None) -> tuple[list[dict], tuple[str, str]]:
-    page_els, title, url = await scan_page()
+async def scan_all(
+    app_filter: str | None = None,
+    query: str | None = None,
+    goal: str = "",
+) -> tuple[list[dict], dict]:
+    page_els, page_info = await scan_page(goal=goal or (query or ""))
     if app_filter and "chrome" not in app_filter.lower():
         page_els = []
     if query:
@@ -66,14 +73,14 @@ async def scan_all(app_filter: str | None = None, query: str | None = None) -> t
         scan_elements,
         app_filter=app_filter,
         query=query,
-        max_results=20 if page_els else 40,
+        max_results=12 if page_els else 40,
     )
 
     merged: list[dict] = []
     for el in page_els + desktop_els:
         el["id"] = len(merged) + 1
         merged.append(el)
-    return merged, (title, url)
+    return merged, page_info
 
 
 async def execute_action(spec: dict) -> tuple[bool, str]:
@@ -96,24 +103,33 @@ async def execute_action(spec: dict) -> tuple[bool, str]:
         await update_pill(f"Launched {spec['text']}" if ok else method)
         return ok, f"launch_app {spec['text']} -> {'OK' if ok else method}"
 
+    if action == "scroll":
+        direction = (spec.get("text") or "down").strip().lower()
+        if direction not in {"up", "down"}:
+            direction = "down"
+        ok, method = await scroll_page(direction)
+        print(f"[*] scroll {direction} -> {ok} ({method})")
+        await send_to("overlay", {"action": "clear"})
+        await update_pill(f"Scrolled {direction}" if ok else method)
+        return ok, f"scroll {direction} -> {'OK' if ok else method}"
+
     match = spec["match"]
     is_cdp = match.get("source") == "cdp"
     verb = "Typing into" if action == "type" else "Clicking"
-    await send_to(
-        "overlay",
-        {
-            "action": "draw",
-            "shapes": [
-                {"type": "circle", "x": match["cx"], "y": match["cy"], "r": 18, "color": "#ef4444"},
-                {
-                    "type": "label",
-                    "x": match["x"],
-                    "y": max(4, match["y"] - 32),
-                    "text": f"{verb}: {match['name']}",
-                },
-            ],
-        },
-    )
+
+    if match.get("offscreen"):
+        shapes = [{"type": "label", "x": 140, "y": 84, "text": f"{verb}: {match['name']}"}]
+    else:
+        shapes = [
+            {"type": "circle", "x": match["cx"], "y": match["cy"], "r": 18, "color": "#ef4444"},
+            {
+                "type": "label",
+                "x": match["x"],
+                "y": max(4, match["y"] - 32),
+                "text": f"{verb}: {match['name']}",
+            },
+        ]
+    await send_to("overlay", {"action": "draw", "shapes": shapes})
 
     if action == "type":
         if is_cdp:
@@ -150,13 +166,15 @@ async def run_task_loop(my_gen: int):
             return
 
         await update_pill(f"Step {step}: Thinking...")
-        elements, page_info = await scan_all()
+        elements, page_info = await scan_all(goal=active_task["instruction"])
         if my_gen != task_gen:
             return
         last_elements = elements
+
+        preview = page_info.get("text", "").replace("\n", " // ")[:160]
         print(
-            f"[scan step {step}] {len(elements)} elements "
-            f"(apps={sorted(set(e['app'] for e in elements))}, url={page_info[1]!r})"
+            f"[scan step {step}] {len(elements)} els | url={page_info.get('url')!r} "
+            f"| scroll={page_info.get('scroll_pct')}% | text={preview!r}"
         )
 
         plan = await plan_action(
@@ -179,7 +197,18 @@ async def run_task_loop(my_gen: int):
 
         if action == "done":
             active_task = None
-            await send_to("overlay", {"action": "clear"})
+            if reason:
+                await send_to(
+                    "overlay",
+                    {
+                        "action": "draw",
+                        "shapes": [
+                            {"type": "label", "x": 140, "y": 84, "text": f"MyDive: {reason}"},
+                        ],
+                    },
+                )
+            else:
+                await send_to("overlay", {"action": "clear"})
             await update_pill(reason or "Done!")
             return
 
@@ -197,7 +226,9 @@ async def run_task_loop(my_gen: int):
             continue
 
         spec: dict | None = None
-        if action in {"open_url", "launch_app"} and value:
+        if action == "scroll":
+            spec = {"action": "scroll", "text": value or "down"}
+        elif action in {"open_url", "launch_app"} and value:
             spec = {"action": action, "text": value}
         else:
             match = next((e for e in elements if e["id"] == target_id), None)
@@ -228,40 +259,59 @@ async def run_task_loop(my_gen: int):
             spec = {"action": action, "match": match, "text": value}
 
         if active_task["auto_act"]:
+            url_now = page_info.get("url", "")
+            sig = (action, spec["match"]["name"] if "match" in spec else spec.get("text", ""), url_now)
+            if action == "click" and sig == active_task.get("last_sig"):
+                print(f"[!] Blocked duplicate click on {sig[1]!r}")
+                active_task["history"].append(
+                    f"BLOCKED duplicate click on {sig[1]!r} — choose a DIFFERENT link, Search, or return done"
+                )
+                active_task["step"] += 1
+                continue
+            active_task["last_sig"] = sig
+
             _, summary = await execute_action(spec)
             if my_gen != task_gen or active_task is None:
                 return
             active_task["history"].append(summary)
             active_task["step"] += 1
-            settle = 3.5 if action in {"open_url", "launch_app"} else 2.0
+            if action in {"open_url", "launch_app"}:
+                settle = 3.5
+            elif action == "scroll":
+                settle = 0.8
+            else:
+                settle = 2.0
             await asyncio.sleep(settle)
             continue
 
         pending_action = spec
-        if action in {"open_url", "launch_app"}:
-            verb = "Open" if action == "open_url" else "Launch"
+        if action in {"open_url", "launch_app", "scroll"}:
+            if action == "open_url":
+                tag = f"[{step}] Open {value}?"
+            elif action == "launch_app":
+                tag = f"[{step}] Launch {value}?"
+            else:
+                tag = f"[{step}] Scroll {spec['text']}?"
             await send_to("overlay", {"action": "clear"})
-            await update_pill(f"[{step}] {verb} {value}?")
+            await update_pill(tag)
         else:
             match = spec["match"]
-            x, y, w, h = match["x"], match["y"], match["w"], match["h"]
-            label_y = y + h + 4 if y < 34 else y - 32
             tag = (
                 f"[{step}] Type '{value}' in {match['name']}?"
                 if action == "type"
                 else f"[{step}] Click {match['name']}?"
             )
-            await send_to(
-                "overlay",
-                {
-                    "action": "draw",
-                    "shapes": [
-                        {"type": "box", "x": x, "y": y, "w": w, "h": h, "color": "#f59e0b"},
-                        {"type": "circle", "x": match["cx"], "y": match["cy"], "r": 12, "color": "#f59e0b"},
-                        {"type": "label", "x": x, "y": label_y, "text": tag},
-                    ],
-                },
-            )
+            if match.get("offscreen"):
+                shapes = [{"type": "label", "x": 140, "y": 84, "text": tag}]
+            else:
+                x, y, w, h = match["x"], match["y"], match["w"], match["h"]
+                label_y = y + h + 4 if y < 34 else y - 32
+                shapes = [
+                    {"type": "box", "x": x, "y": y, "w": w, "h": h, "color": "#f59e0b"},
+                    {"type": "circle", "x": match["cx"], "y": match["cy"], "r": 12, "color": "#f59e0b"},
+                    {"type": "label", "x": x, "y": label_y, "text": tag},
+                ]
+            await send_to("overlay", {"action": "draw", "shapes": shapes})
             await update_pill(tag)
         return
 
@@ -282,7 +332,7 @@ async def confirm_pending(my_gen: int):
     if active_task is not None:
         active_task["history"].append(summary)
         active_task["step"] += 1
-        settle = 3.5 if spec["action"] in {"open_url", "launch_app"} else 2.0
+        settle = 3.5 if spec["action"] in {"open_url", "launch_app"} else 1.8
         await asyncio.sleep(settle)
         if my_gen == task_gen:
             await run_task_loop(my_gen)
@@ -350,7 +400,7 @@ async def websocket_endpoint(websocket: WebSocket, role: str):
                     app_filter = text[4:].strip() or None
                     elements, page_info = await scan_all(app_filter=app_filter)
                     last_elements = elements
-                    print(f"[scan] {len(elements)} elements (page={page_info[1]!r})")
+                    print(f"[scan] {len(elements)} elements (page={page_info.get('url')!r})")
                     for el in elements[:30]:
                         print(f"  [{el['id']}] ({el['app']} / {el['role']}) {el['name']} @ ({el['cx']},{el['cy']})")
                     await send_to(
