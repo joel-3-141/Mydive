@@ -23,6 +23,8 @@ pub fn run() {
         .setup(|app| {
             if let Some(overlay) = app.get_webview_window("overlay") {
                 let _ = overlay.set_focusable(false);
+                let _ = overlay.set_fullscreen(false);
+                let _ = overlay.unmaximize();
                 if let Ok(Some(monitor)) = overlay.primary_monitor() {
                     let size = monitor.size();
                     let margin_x: u32 = 80;

@@ -37,7 +37,7 @@ INTERACTIVE_ROLES = {
     "icon",
     "list item",
     "tree item",
-    "panel",
+    "heading",
 }
 
 
@@ -83,9 +83,10 @@ def _is_showing(node) -> bool:
 def scan_elements(
     app_filter: str | None = None,
     query: str | None = None,
-    max_results: int = 40,
-    max_per_app: int = 12,
-    max_depth: int = 12,
+    max_results: int = 55,
+    max_per_app: int = 25,
+    max_depth: int = 24,
+    max_nodes_per_app: int = 2500,
 ) -> list[dict]:
     desktop = Atspi.get_desktop(0)
     results: list[dict] = []
@@ -94,9 +95,16 @@ def scan_elements(
     af = app_filter.lower().strip() if app_filter else None
     per_app_cap = max_results if (af or q) else max_per_app
 
-    def walk(node, app_name: str, depth: int, app_counter: list[int]):
-        if len(results) >= max_results or app_counter[0] >= per_app_cap or depth > max_depth:
+    def walk(node, app_name: str, depth: int, stats: list[int]):
+        # stats = [app_matches, nodes_visited]
+        if (
+            len(results) >= max_results
+            or stats[0] >= per_app_cap
+            or stats[1] >= max_nodes_per_app
+            or depth > max_depth
+        ):
             return
+        stats[1] += 1
         if not _is_showing(node):
             return
 
@@ -109,7 +117,7 @@ def scan_elements(
         if q:
             is_candidate = bool(name) and (q in name.lower())
         else:
-            is_candidate = (role in INTERACTIVE_ROLES) and bool(name) and role != "panel"
+            is_candidate = (role in INTERACTIVE_ROLES) and bool(name)
 
         if is_candidate:
             rect = _get_rect(node)
@@ -121,7 +129,7 @@ def scan_elements(
                         "id": len(results) + 1,
                         "app": app_name,
                         "role": role,
-                        "name": name[:40],
+                        "name": name[:60],
                         "x": x,
                         "y": y,
                         "w": w,
@@ -131,7 +139,7 @@ def scan_elements(
                         "_node": node,
                     }
                 )
-                app_counter[0] += 1
+                stats[0] += 1
 
         try:
             count = min(node.get_child_count(), 120)
@@ -139,12 +147,16 @@ def scan_elements(
             return
 
         for idx in range(count):
-            if len(results) >= max_results or app_counter[0] >= per_app_cap:
+            if (
+                len(results) >= max_results
+                or stats[0] >= per_app_cap
+                or stats[1] >= max_nodes_per_app
+            ):
                 break
             try:
                 child = node.get_child_at_index(idx)
                 if child:
-                    walk(child, app_name, depth + 1, app_counter)
+                    walk(child, app_name, depth + 1, stats)
             except Exception:
                 continue
 
@@ -159,13 +171,13 @@ def scan_elements(
             if af and af not in app_name.lower():
                 continue
 
-            app_counter = [0]
+            stats = [0, 0]
             for w_idx in range(app.get_child_count()):
-                if app_counter[0] >= per_app_cap:
+                if stats[0] >= per_app_cap or stats[1] >= max_nodes_per_app:
                     break
                 win = app.get_child_at_index(w_idx)
                 if win:
-                    walk(win, app_name, 0, app_counter)
+                    walk(win, app_name, 0, stats)
         except Exception:
             continue
 

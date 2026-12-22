@@ -29,13 +29,14 @@
         "label": "overlay",
         "title": "MyDive Overlay",
         "url": "index.html?view=overlay",
-        "fullscreen": true,
-        "resizable": false,
+        "fullscreen": false,
+        "resizable": true,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "focus": false
+        "focus": false,
+        "maximized": false
       }
     ],
     "security": {

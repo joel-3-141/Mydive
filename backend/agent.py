@@ -11,7 +11,7 @@ RESPONSE_SCHEMA = {
     "properties": {
         "action": {
             "type": "string",
-            "enum": ["click", "type", "highlight", "open_url", "launch_app", "none"],
+            "enum": ["click", "type", "highlight", "open_url", "launch_app", "wait", "done", "none"],
         },
         "element_id": {"type": "integer"},
         "text": {"type": "string"},
@@ -20,24 +20,28 @@ RESPONSE_SCHEMA = {
     "required": ["action", "element_id", "text", "reason"],
 }
 
-SYSTEM_PROMPT = """You are MyDive, a fast local Linux desktop assistant.
-Choose the single best action for the user request.
-Return ONLY a raw JSON object with keys: action, element_id, text, reason.
+SYSTEM_PROMPT = """You are MyDive, a multi-step local Linux desktop and browser assistant.
+You receive a user goal, completed steps, the current Chrome page (if open), and a numbered list of visible UI elements.
+Choose ONLY the next single action. Return ONLY raw JSON with keys: action, element_id, text, reason.
 
 Actions:
-- "open_url": user wants to open a website, web app, or web search (put full https:// URL in "text", element_id 0). NEVER use launch_app for websites like YouTube, GitHub, Gmail, Google, or Reddit.
-- "launch_app": user explicitly wants to open a local Ubuntu desktop app (put one of: vscode, chrome, firefox, terminal, files, settings, calculator, text editor in "text", element_id 0).
-- "click": user wants to click, toggle, or open a visible UI element from the list (set element_id, text "").
-- "type": user wants to type text into a visible text/entry UI element (set element_id, put text to type in "text").
-- "highlight": user only wants to find or point out a visible UI element (set element_id, text "").
-- "none": nothing matches (element_id 0, text "").
+- "open_url": navigate Chrome directly to any website or search URL (full https:// URL in "text", element_id 0). This automatically opens Chrome if it is not running—NEVER call launch_app before open_url.
+- "launch_app": launch a local Ubuntu app ONLY from this exact list: vscode, chrome, firefox, terminal, files, settings, calculator, text editor (element_id 0).
+- "click": click a visible UI element from the list (MUST use a real element_id > 0 from the list, text "").
+- "type": type text into a visible entry/input element (MUST use a real element_id > 0 from the list, put text in "text"; automatically presses Enter).
+- "highlight": locate/point out an element when the user only asks to find or show it.
+- "wait": wait 2 seconds for a page to finish loading (element_id 0, text "").
+- "done": the user's FULL goal is already achieved (for example, the requested video URL /watch?v= is already open).
+- "none": impossible or no matching element exists (element_id 0, text "").
 
-Examples:
-- "open youtube" -> {"action": "open_url", "element_id": 0, "text": "https://www.youtube.com", "reason": "Open YouTube"}
-- "search robotics on youtube" -> {"action": "open_url", "element_id": 0, "text": "https://www.youtube.com/results?search_query=robotics", "reason": "Search YouTube"}
-- "open calculator" -> {"action": "launch_app", "element_id": 0, "text": "calculator", "reason": "Launch Calculator"}
-
-Keep "reason" under 8 words."""
+Multi-step rules:
+- Check "Completed steps" and "Current browser page" first. NEVER repeat an action that already succeeded.
+- For "play most famous / popular video of <creator> on youtube":
+  1. First use open_url to go directly to their search or channel (e.g. "https://www.youtube.com/results?search_query=mkbhd" or "https://www.youtube.com/@mkbhd/videos").
+  2. On the channel Videos page, click the "Popular" tab/button if you haven't yet.
+  3. Once videos are sorted by Popular, click the first video title link.
+  4. Once the browser URL contains "/watch?v=", immediately return "done".
+- Keep "reason" under 8 words."""
 
 
 def _parse_json(text: str) -> dict:
@@ -50,7 +54,12 @@ def _parse_json(text: str) -> dict:
         raise
 
 
-async def plan_action(instruction: str, elements: list[dict]) -> dict:
+async def plan_action(
+    instruction: str,
+    elements: list[dict],
+    history: list[str] | None = None,
+    page_info: tuple[str, str] = ("", ""),
+) -> dict:
     compact_tree = (
         "\n".join(
             f"[{el['id']}] app={el['app']} | role={el['role']} | name={el['name']}"
@@ -60,18 +69,27 @@ async def plan_action(instruction: str, elements: list[dict]) -> dict:
         else "(no visible UI elements)"
     )
 
+    history_block = "\n".join(f"- {h}" for h in history) if history else "(none yet)"
+    page_title, page_url = page_info
+    page_block = f"{page_title} ({page_url})" if page_url else "(Chrome CDP not open yet)"
+
     payload = {
         "model": MODEL_NAME,
         "stream": False,
         "think": False,
         "keep_alive": "15m",
         "format": RESPONSE_SCHEMA,
-        "options": {"temperature": 0, "num_predict": 140, "num_ctx": 2048},
+        "options": {"temperature": 0, "num_predict": 160, "num_ctx": 4096},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": f"User request: {instruction}\n\nVisible UI elements:\n{compact_tree}",
+                "content": (
+                    f"User goal: {instruction}\n\n"
+                    f"Current browser page: {page_block}\n\n"
+                    f"Completed steps:\n{history_block}\n\n"
+                    f"Visible UI elements:\n{compact_tree}"
+                ),
             },
         ],
     }
