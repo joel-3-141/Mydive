@@ -8,6 +8,8 @@ function PillView() {
   const [input, setInput] = useState("");
   const [status, setStatus] = useState("Connecting...");
   const [connected, setConnected] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [mode, setMode] = useState<"guide" | "act">("guide");
   const wsRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
@@ -24,10 +26,13 @@ function PillView() {
       };
       ws.onmessage = (e) => {
         const data = JSON.parse(e.data);
-        if (data.status) setStatus(data.status);
+        if (data.status !== undefined) setStatus(data.status);
+        if (typeof data.pending === "boolean") setPending(data.pending);
+        if (data.mode === "guide" || data.mode === "act") setMode(data.mode);
       };
       ws.onclose = () => {
         setConnected(false);
+        setPending(false);
         setStatus("Reconnecting...");
         timer = window.setTimeout(connect, 1500);
       };
@@ -40,11 +45,29 @@ function PillView() {
     };
   }, []);
 
+  const triggerConfirm = () => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ event: "confirm" }));
+    }
+  };
+
   const sendCommand = () => {
     const trimmed = input.trim();
-    if (!trimmed || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    if (!trimmed) {
+      if (pending) triggerConfirm();
+      return;
+    }
+    if (wsRef.current?.readyState !== WebSocket.OPEN) return;
     wsRef.current.send(JSON.stringify({ event: "command", text: trimmed }));
     setInput("");
+  };
+
+  const toggleMode = () => {
+    const next = mode === "guide" ? "act" : "guide";
+    setMode(next);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ event: "set_mode", mode: next }));
+    }
   };
 
   const triggerStop = () => {
@@ -59,12 +82,12 @@ function PillView() {
       style={{
         display: "flex",
         alignItems: "center",
-        gap: "8px",
+        gap: "6px",
         height: "52px",
         margin: "6px",
-        padding: "0 14px",
+        padding: "0 12px",
         borderRadius: "999px",
-        background: "rgba(18, 18, 22, 0.9)",
+        background: "rgba(18, 18, 22, 0.92)",
         border: "1px solid rgba(255, 255, 255, 0.15)",
         color: "#fff",
         boxShadow: "0 8px 24px rgba(0,0,0,0.35)",
@@ -76,31 +99,72 @@ function PillView() {
         title={status}
         style={{
           fontWeight: 600,
-          fontSize: "13px",
+          fontSize: "12px",
           whiteSpace: "nowrap",
           color: connected ? "#4ade80" : "#facc15",
         }}
       >
         ● MyDive
       </span>
+      <button
+        onClick={toggleMode}
+        title="Click to switch between Guide (confirm) and Act (instant)"
+        style={{
+          background: mode === "act" ? "#7c3aed" : "rgba(255,255,255,0.12)",
+          color: "#fff",
+          border: "none",
+          borderRadius: "999px",
+          padding: "4px 8px",
+          fontWeight: 600,
+          fontSize: "11px",
+          cursor: "pointer",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {mode === "act" ? "Act" : "Guide"}
+      </button>
       <input
         type="text"
         value={input}
         onChange={(e) => setInput(e.target.value)}
         onKeyDown={(e) => e.key === "Enter" && sendCommand()}
-        placeholder={connected ? "Type a command + Enter..." : "Waiting for backend..."}
+        placeholder={
+          connected
+            ? status === "Ready"
+              ? "Ask MyDive + Enter..."
+              : status
+            : "Waiting for backend..."
+        }
         style={{
           flex: 1,
           minWidth: 0,
           background: "rgba(255,255,255,0.08)",
           border: "none",
           borderRadius: "8px",
-          padding: "6px 10px",
+          padding: "6px 8px",
           color: "#fff",
           outline: "none",
-          fontSize: "13px",
+          fontSize: "12px",
         }}
       />
+      {pending && (
+        <button
+          onClick={triggerConfirm}
+          title="Execute pending action (or press Enter)"
+          style={{
+            background: "#22c55e",
+            color: "#052e16",
+            border: "none",
+            borderRadius: "999px",
+            padding: "5px 10px",
+            fontWeight: 700,
+            fontSize: "12px",
+            cursor: "pointer",
+          }}
+        >
+          Go
+        </button>
+      )}
       <button
         onClick={triggerStop}
         style={{
@@ -108,9 +172,9 @@ function PillView() {
           color: "#111",
           border: "none",
           borderRadius: "999px",
-          padding: "5px 10px",
+          padding: "5px 9px",
           fontWeight: 700,
-          fontSize: "12px",
+          fontSize: "11px",
           cursor: "pointer",
         }}
       >
@@ -124,10 +188,11 @@ function PillView() {
           color: "#fff",
           border: "none",
           borderRadius: "999px",
-          width: "26px",
-          height: "26px",
+          width: "24px",
+          height: "24px",
           fontWeight: 700,
           cursor: "pointer",
+          flexShrink: 0,
         }}
       >
         ×

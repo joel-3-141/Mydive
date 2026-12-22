@@ -3,7 +3,6 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi
 
-# Background daemons and MyDive itself that we ignore during scans
 SKIP_APPS = {
     "frontend",
     "mydive",
@@ -64,7 +63,6 @@ def _get_rect(node) -> tuple[int, int, int, int] | None:
         ext = comp.get_extents(Atspi.CoordType.SCREEN)
         if ext.width < 8 or ext.height < 8:
             return None
-        # Skip off-screen elements or giant whole-window containers
         if ext.x < 0 or ext.y < 0 or (ext.width > 1200 and ext.height > 650):
             return None
         return int(ext.x), int(ext.y), int(ext.width), int(ext.height)
@@ -85,7 +83,8 @@ def _is_showing(node) -> bool:
 def scan_elements(
     app_filter: str | None = None,
     query: str | None = None,
-    max_results: int = 35,
+    max_results: int = 40,
+    max_per_app: int = 12,
     max_depth: int = 12,
 ) -> list[dict]:
     desktop = Atspi.get_desktop(0)
@@ -93,9 +92,10 @@ def scan_elements(
     seen_rects: set[tuple[int, int, int, int]] = set()
     q = query.lower().strip() if query else None
     af = app_filter.lower().strip() if app_filter else None
+    per_app_cap = max_results if (af or q) else max_per_app
 
-    def walk(node, app_name: str, depth: int):
-        if len(results) >= max_results or depth > max_depth:
+    def walk(node, app_name: str, depth: int, app_counter: list[int]):
+        if len(results) >= max_results or app_counter[0] >= per_app_cap or depth > max_depth:
             return
         if not _is_showing(node):
             return
@@ -106,7 +106,6 @@ def scan_elements(
         except Exception:
             return
 
-        is_candidate = False
         if q:
             is_candidate = bool(name) and (q in name.lower())
         else:
@@ -132,6 +131,7 @@ def scan_elements(
                         "_node": node,
                     }
                 )
+                app_counter[0] += 1
 
         try:
             count = min(node.get_child_count(), 120)
@@ -139,12 +139,12 @@ def scan_elements(
             return
 
         for idx in range(count):
-            if len(results) >= max_results:
+            if len(results) >= max_results or app_counter[0] >= per_app_cap:
                 break
             try:
                 child = node.get_child_at_index(idx)
                 if child:
-                    walk(child, app_name, depth + 1)
+                    walk(child, app_name, depth + 1, app_counter)
             except Exception:
                 continue
 
@@ -159,10 +159,13 @@ def scan_elements(
             if af and af not in app_name.lower():
                 continue
 
+            app_counter = [0]
             for w_idx in range(app.get_child_count()):
+                if app_counter[0] >= per_app_cap:
+                    break
                 win = app.get_child_at_index(w_idx)
                 if win:
-                    walk(win, app_name, 0)
+                    walk(win, app_name, 0, app_counter)
         except Exception:
             continue
 

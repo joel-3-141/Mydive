@@ -1,14 +1,62 @@
 import shutil
 import subprocess
 
+SAFE_APPS: dict[str, list[str]] = {
+    "vscode": ["code"],
+    "vs code": ["code"],
+    "code": ["code"],
+    "chrome": ["google-chrome"],
+    "google chrome": ["google-chrome"],
+    "browser": ["google-chrome"],
+    "firefox": ["firefox"],
+    "terminal": ["gnome-terminal"],
+    "files": ["nautilus"],
+    "file manager": ["nautilus"],
+    "nautilus": ["nautilus"],
+    "settings": ["gnome-control-center"],
+    "calculator": ["gnome-calculator"],
+    "text editor": ["gedit"],
+}
+
+
+def open_url(url: str) -> tuple[bool, str]:
+    clean = url.strip()
+    if not clean.startswith(("http://", "https://")):
+        clean = f"https://{clean}"
+    try:
+        subprocess.Popen(
+            ["xdg-open", clean],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True, f"xdg-open {clean}"
+    except Exception as e:
+        return False, f"open_url error: {e}"
+
+
+def launch_app(app_name: str) -> tuple[bool, str]:
+    key = app_name.strip().lower()
+    cmd = SAFE_APPS.get(key)
+    if not cmd:
+        return False, f"App '{app_name}' not in SAFE_APPS list"
+    if not shutil.which(cmd[0]):
+        return False, f"Binary '{cmd[0]}' is not installed"
+    try:
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True, f"launched {cmd[0]}"
+    except Exception as e:
+        return False, f"launch error: {e}"
+
 
 def click_element(el: dict) -> tuple[bool, str]:
-    """Tier 2A: Native AT-SPI2 action click (instant, no cursor hijack).
-    Tier 2B: Fallback to ydotool at element center (cx, cy).
-    """
     node = el.get("_node")
 
-    # 1. Try native AT-SPI2 Action interface
     if node is not None:
         try:
             action = node.get_action_iface()
@@ -24,7 +72,6 @@ def click_element(el: dict) -> tuple[bool, str]:
         except Exception:
             pass
 
-    # 2. Fallback: ydotool physical click if installed
     if shutil.which("ydotool"):
         try:
             cx, cy = int(el["cx"]), int(el["cy"])
@@ -39,3 +86,35 @@ def click_element(el: dict) -> tuple[bool, str]:
             return False, f"ydotool error: {e}"
 
     return False, "No AT-SPI2 action & ydotool not installed"
+
+
+def type_text(el: dict, text: str) -> tuple[bool, str]:
+    node = el.get("_node")
+
+    if node is not None:
+        try:
+            comp = node.get_component_iface()
+            if comp:
+                comp.grab_focus()
+        except Exception:
+            pass
+
+        try:
+            editable = node.get_editable_text_iface()
+            if editable:
+                if editable.set_text_contents(text):
+                    return True, "AT-SPI2 set_text"
+                if editable.insert_text(0, text, len(text)):
+                    return True, "AT-SPI2 insert_text"
+        except Exception:
+            pass
+
+    if shutil.which("ydotool"):
+        try:
+            click_element(el)
+            subprocess.run(["ydotool", "type", text], check=True, timeout=3)
+            return True, "ydotool type"
+        except Exception as e:
+            return False, f"ydotool type error: {e}"
+
+    return False, "Field not AT-SPI2 editable & ydotool not installed"
