@@ -1,18 +1,68 @@
 import "./App.css";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
+const WS_BASE = "ws://127.0.0.1:8765/ws";
+
 function PillView() {
+  const [input, setInput] = useState("");
+  const [status, setStatus] = useState("Connecting...");
+  const [connected, setConnected] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    let ws: WebSocket;
+    let timer: number;
+
+    const connect = () => {
+      ws = new WebSocket(`${WS_BASE}/pill`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        setConnected(true);
+        setStatus("Ready");
+      };
+      ws.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        if (data.status) setStatus(data.status);
+      };
+      ws.onclose = () => {
+        setConnected(false);
+        setStatus("Reconnecting...");
+        timer = window.setTimeout(connect, 1500);
+      };
+    };
+
+    connect();
+    return () => {
+      window.clearTimeout(timer);
+      ws?.close();
+    };
+  }, []);
+
+  const sendCommand = () => {
+    const trimmed = input.trim();
+    if (!trimmed || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({ event: "command", text: trimmed }));
+    setInput("");
+  };
+
+  const triggerStop = () => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ event: "stop" }));
+    }
+  };
+
   return (
     <div
       data-tauri-drag-region
       style={{
         display: "flex",
         alignItems: "center",
-        justifyContent: "space-between",
+        gap: "8px",
         height: "52px",
         margin: "6px",
-        padding: "0 16px",
+        padding: "0 14px",
         borderRadius: "999px",
         background: "rgba(18, 18, 22, 0.9)",
         border: "1px solid rgba(255, 255, 255, 0.15)",
@@ -21,40 +71,75 @@ function PillView() {
         cursor: "grab",
       }}
     >
-      <span data-tauri-drag-region style={{ fontWeight: 600, fontSize: "14px" }}>
+      <span
+        data-tauri-drag-region
+        title={status}
+        style={{
+          fontWeight: 600,
+          fontSize: "13px",
+          whiteSpace: "nowrap",
+          color: connected ? "#4ade80" : "#facc15",
+        }}
+      >
         ● MyDive
       </span>
       <input
         type="text"
-        placeholder="Ask or command..."
+        value={input}
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && sendCommand()}
+        placeholder={connected ? "Type a command + Enter..." : "Waiting for backend..."}
         style={{
           flex: 1,
-          margin: "0 12px",
+          minWidth: 0,
           background: "rgba(255,255,255,0.08)",
           border: "none",
           borderRadius: "8px",
           padding: "6px 10px",
           color: "#fff",
           outline: "none",
+          fontSize: "13px",
         }}
       />
       <button
+        onClick={triggerStop}
+        style={{
+          background: "#f59e0b",
+          color: "#111",
+          border: "none",
+          borderRadius: "999px",
+          padding: "5px 10px",
+          fontWeight: 700,
+          fontSize: "12px",
+          cursor: "pointer",
+        }}
+      >
+        Stop
+      </button>
+      <button
         onClick={() => invoke("quit_app")}
+        title="Quit MyDive"
         style={{
           background: "#ef4444",
           color: "#fff",
           border: "none",
           borderRadius: "999px",
-          padding: "6px 12px",
-          fontWeight: 600,
+          width: "26px",
+          height: "26px",
+          fontWeight: 700,
           cursor: "pointer",
         }}
       >
-        Quit
+        ×
       </button>
     </div>
   );
 }
+
+type Shape =
+  | { type: "circle"; x: number; y: number; r: number; color?: string }
+  | { type: "box"; x: number; y: number; w: number; h: number; color?: string }
+  | { type: "label"; x: number; y: number; text: string };
 
 function OverlayView() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -62,23 +147,66 @@ function OverlayView() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
 
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.beginPath();
-    ctx.arc(150, 150, 36, 0, Math.PI * 2);
-    ctx.strokeStyle = "#3b82f6";
-    ctx.lineWidth = 4;
-    ctx.stroke();
+    const resize = () => {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    };
+    resize();
+    window.addEventListener("resize", resize);
 
-    ctx.fillStyle = "rgba(18, 18, 22, 0.85)";
-    ctx.fillRect(198, 132, 175, 34);
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "14px system-ui";
-    ctx.fillText("MyDive Overlay OK!", 210, 154);
+    const drawShapes = (shapes: Shape[]) => {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      for (const s of shapes) {
+        if (s.type === "box") {
+          ctx.strokeStyle = s.color || "#22c55e";
+          ctx.lineWidth = 3;
+          ctx.strokeRect(s.x, s.y, s.w, s.h);
+        } else if (s.type === "circle") {
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+          ctx.strokeStyle = s.color || "#3b82f6";
+          ctx.lineWidth = 4;
+          ctx.stroke();
+        } else if (s.type === "label") {
+          ctx.font = "14px system-ui";
+          const pad = 10;
+          const tw = ctx.measureText(s.text).width;
+          ctx.fillStyle = "rgba(18, 18, 22, 0.88)";
+          ctx.fillRect(s.x, s.y, tw + pad * 2, 30);
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(s.text, s.x + pad, s.y + 20);
+        }
+      }
+    };
+
+    let ws: WebSocket;
+    let timer: number;
+
+    const connect = () => {
+      ws = new WebSocket(`${WS_BASE}/overlay`);
+      ws.onmessage = (e) => {
+        const data = JSON.parse(e.data);
+        if (data.action === "clear") {
+          drawShapes([]);
+        } else if (data.action === "draw" && Array.isArray(data.shapes)) {
+          drawShapes(data.shapes);
+        }
+      };
+      ws.onclose = () => {
+        timer = window.setTimeout(connect, 1500);
+      };
+    };
+
+    connect();
+    return () => {
+      window.removeEventListener("resize", resize);
+      window.clearTimeout(timer);
+      ws?.close();
+    };
   }, []);
 
   return <canvas ref={canvasRef} style={{ width: "100vw", height: "100vh", display: "block" }} />;
