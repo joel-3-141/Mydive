@@ -3,6 +3,8 @@ import json
 import os
 import shutil
 import subprocess
+import time
+from urllib.parse import quote
 import httpx
 import websockets
 
@@ -71,7 +73,7 @@ SCAN_JS_FN = r"""(goal) => {
   };
 
   const mainRoot = document.querySelector('ytd-page-manager, main, [role="main"], #primary');
-  const selector = 'input, textarea, [role="combobox"], [role="tab"], yt-chip-cloud-chip-renderer, button, [role="button"], a[href]';
+  const selector = 'input, textarea, [contenteditable="true"], [role="combobox"], [role="tab"], yt-chip-cloud-chip-renderer, button, [role="button"], a[href]';
   const nodes = document.querySelectorAll(selector);
 
   const seen = new Set();
@@ -84,14 +86,13 @@ SCAN_JS_FN = r"""(goal) => {
     const visibleNow = inViewport(r);
     const tag = el.tagName.toLowerCase();
     const roleAttr = (el.getAttribute('role') || '').toLowerCase();
-    const isInput = tag === 'input' || tag === 'textarea' || roleAttr === 'combobox';
+    const isEditable = el.getAttribute('contenteditable') === 'true';
+    const isInput = tag === 'input' || tag === 'textarea' || roleAttr === 'combobox' || isEditable;
     const label = getLabel(el);
     if (!label && !isInput) continue;
 
     const hrefHint = getHrefHint(el);
     const matchScore = scoreText(label) + scoreText(hrefHint);
-
-    // Keep all visible-in-viewport elements + any off-screen element matching the goal
     if (!visibleNow && matchScore === 0) continue;
 
     let finalLabel = label || `${tag} field`;
@@ -139,7 +140,6 @@ SCAN_JS_FN = r"""(goal) => {
 
   buckets.matched.sort((a, b) => b.score - a.score || (a.offscreen ? 1 : 0) - (b.offscreen ? 1 : 0));
 
-  // Collect both goal/price-matched snippets (whole page) and current viewport text
   const matchedSnippets = [];
   const viewportSnippets = [];
   const seenText = new Set();
@@ -189,13 +189,87 @@ SCAN_JS_FN = r"""(goal) => {
     at_bottom: atBottom,
     elements: [
       ...buckets.matched.slice(0, 22),
-      ...buckets.inputs.slice(0, 5),
+      ...buckets.inputs.slice(0, 6),
       ...buckets.nav.slice(0, 14),
       ...buckets.main.slice(0, 18),
       ...buckets.other.slice(0, 6),
     ],
   };
 }"""
+
+
+class CDPSession:
+    """Persistent Chrome DevTools Protocol WebSocket client with auto-reconnect."""
+
+    def __init__(self):
+        self._http = httpx.AsyncClient(timeout=0.8)
+        self._ws = None
+        self._ws_url: str | None = None
+        self._cmd_id = 0
+        self._lock = asyncio.Lock()
+
+    async def get_active_target(self) -> tuple[str | None, str, str]:
+        try:
+            resp = await self._http.get(f"{CDP_HTTP}/json/list")
+            if resp.status_code != 200:
+                return None, "", ""
+            targets = resp.json()
+        except Exception:
+            return None, "", ""
+
+        for t in targets:
+            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                url = t.get("url", "")
+                if not url.startswith(("devtools://", "chrome-extension://")):
+                    return t["webSocketDebuggerUrl"], t.get("title", ""), url
+        return None, "", ""
+
+    async def _close_ws(self):
+        if self._ws is not None:
+            try:
+                await self._ws.close()
+            except Exception:
+                pass
+        self._ws = None
+        self._ws_url = None
+
+    async def _ensure_ws(self, ws_url: str):
+        if self._ws is not None and self._ws_url == ws_url:
+            return
+        await self._close_ws()
+        self._ws = await websockets.connect(ws_url, max_size=4_000_000)
+        self._ws_url = ws_url
+
+    async def call(self, method: str, params: dict | None = None, ws_url: str | None = None) -> dict:
+        async with self._lock:
+            target_url = ws_url
+            if not target_url:
+                target_url, _, _ = await self.get_active_target()
+            if not target_url:
+                raise RuntimeError("No active Chrome CDP tab")
+
+            for attempt in range(2):
+                try:
+                    await self._ensure_ws(target_url)
+                    self._cmd_id += 1
+                    cid = self._cmd_id
+                    await self._ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
+                    while True:
+                        raw = await asyncio.wait_for(self._ws.recv(), timeout=8.0)
+                        data = json.loads(raw)
+                        if data.get("id") == cid:
+                            return data
+                except Exception:
+                    await self._close_ws()
+                    if attempt == 1:
+                        raise
+                    target_url, _, _ = await self.get_active_target()
+                    if not target_url:
+                        raise RuntimeError("Chrome CDP tab closed")
+            raise RuntimeError("CDP call failed")
+
+
+cdp = CDPSession()
 
 
 def _find_chrome_bin() -> str | None:
@@ -206,37 +280,8 @@ def _find_chrome_bin() -> str | None:
     return None
 
 
-async def _get_active_page_ws() -> tuple[str | None, str, str]:
-    try:
-        async with httpx.AsyncClient(timeout=0.8) as client:
-            resp = await client.get(f"{CDP_HTTP}/json/list")
-            if resp.status_code != 200:
-                return None, "", ""
-            targets = resp.json()
-    except Exception:
-        return None, "", ""
-
-    for t in targets:
-        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-            url = t.get("url", "")
-            if not url.startswith(("devtools://", "chrome-extension://")):
-                return t["webSocketDebuggerUrl"], t.get("title", ""), url
-    return None, "", ""
-
-
-async def _cdp_call(ws_url: str, method: str, params: dict | None = None) -> dict:
-    async with websockets.connect(ws_url, max_size=4_000_000) as ws:
-        req = {"id": 1, "method": method, "params": params or {}}
-        await ws.send(json.dumps(req))
-        while True:
-            raw = await asyncio.wait_for(ws.recv(), timeout=8.0)
-            data = json.loads(raw)
-            if data.get("id") == 1:
-                return data
-
-
 async def ensure_chrome(initial_url: str | None = None) -> tuple[bool, str]:
-    ws_url, _, _ = await _get_active_page_ws()
+    ws_url, _, _ = await cdp.get_active_target()
     if ws_url:
         return True, "Chrome CDP already running"
 
@@ -265,12 +310,51 @@ async def ensure_chrome(initial_url: str | None = None) -> tuple[bool, str]:
         start_new_session=True,
     )
 
-    for _ in range(20):
-        await asyncio.sleep(0.3)
-        ws_url, _, _ = await _get_active_page_ws()
+    for _ in range(30):
+        await asyncio.sleep(0.15)
+        ws_url, _, cur_url = await cdp.get_active_target()
         if ws_url:
+            if initial_url and cur_url in {"", "about:blank", "chrome://new-tab-page/"}:
+                try:
+                    await cdp.call("Page.navigate", {"url": initial_url}, ws_url=ws_url)
+                except Exception:
+                    pass
             return True, "Launched MyDive Chrome (CDP)"
     return False, "Chrome started but CDP port 9222 did not respond"
+
+
+async def wait_for_settle(
+    timeout: float = 3.5,
+    min_wait: float = 0.2,
+    prev_url: str = "",
+) -> float:
+    """Wait until Chrome finishes loading and DOM text stabilizes instead of fixed sleep."""
+    t0 = time.perf_counter()
+    await asyncio.sleep(min_wait)
+
+    last_sig = None
+    stable_ticks = 0
+    probe_js = "({r: document.readyState, u: location.href, l: (document.body?.innerText || '').length})"
+
+    while (time.perf_counter() - t0) < timeout:
+        try:
+            res = await cdp.call("Runtime.evaluate", {"expression": probe_js, "returnByValue": True})
+            val = res.get("result", {}).get("result", {}).get("value")
+            if isinstance(val, dict):
+                ready = val.get("r") in {"interactive", "complete"}
+                sig = (val.get("u", ""), val.get("l", 0))
+                if ready and sig == last_sig and (val.get("l", 0) > 20 or val.get("u") != prev_url):
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        break
+                else:
+                    stable_ticks = 0
+                    last_sig = sig
+        except Exception:
+            stable_ticks = 0
+        await asyncio.sleep(0.12)
+
+    return round((time.perf_counter() - t0) * 1000)
 
 
 async def open_url_in_chrome(url: str) -> tuple[bool, str]:
@@ -278,30 +362,97 @@ async def open_url_in_chrome(url: str) -> tuple[bool, str]:
     if not clean.startswith(("http://", "https://")):
         clean = f"https://{clean}"
 
-    ws_url, _, _ = await _get_active_page_ws()
+    ws_url, _, _ = await cdp.get_active_target()
     if not ws_url:
         ok, msg = await ensure_chrome(clean)
         return ok, f"CDP launch -> {clean}" if ok else msg
 
     try:
-        await _cdp_call(ws_url, "Page.navigate", {"url": clean})
+        await cdp.call("Page.navigate", {"url": clean}, ws_url=ws_url)
         return True, f"CDP navigate -> {clean}"
     except Exception as e:
         return False, f"CDP navigate error: {e}"
 
 
+async def go_back_in_chrome() -> tuple[bool, str]:
+    ws_url, _, _ = await cdp.get_active_target()
+    if not ws_url:
+        return False, "No active Chrome CDP tab"
+    try:
+        await cdp.call("Runtime.evaluate", {"expression": "window.history.back(); true;", "returnByValue": True}, ws_url=ws_url)
+        return True, "CDP back"
+    except Exception as e:
+        return False, f"CDP back error: {e}"
+
+
+async def draft_email_in_chrome(to: str = "", subject: str = "", body: str = "") -> tuple[bool, str]:
+    """Patch an open Gmail compose dialog in-place (<150ms) or open a pre-filled Gmail compose tab."""
+    ws_url, _, url = await cdp.get_active_target()
+
+    # Fast path: if Gmail compose is already open, patch it directly in-place
+    if ws_url and "mail.google.com" in url:
+        patch_js = f"""(() => {{
+          const bodyEl = document.querySelector('div[aria-label="Message Body"][contenteditable="true"], div.Am.Al.editable[contenteditable="true"]');
+          if (!bodyEl) return false;
+          const toVal = {json.dumps(to)};
+          const subVal = {json.dumps(subject)};
+          const bodyVal = {json.dumps(body)};
+
+          if (toVal) {{
+            const toInput = document.querySelector('input[aria-label="To recipients"], input[peoplekit-id], textarea[name="to"]');
+            if (toInput) {{
+              toInput.focus();
+              toInput.value = toVal;
+              toInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              toInput.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }}));
+            }}
+          }}
+          if (subVal) {{
+            const subInput = document.querySelector('input[name="subjectbox"]');
+            if (subInput) {{
+              subInput.focus();
+              subInput.value = subVal;
+              subInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+              subInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            }}
+          }}
+          if (bodyVal) {{
+            bodyEl.focus();
+            bodyEl.innerText = bodyVal;
+            bodyEl.dispatchEvent(new Event('input', {{ bubbles: true }}));
+          }}
+          return true;
+        }})()"""
+        try:
+            res = await cdp.call("Runtime.evaluate", {"expression": patch_js, "returnByValue": True}, ws_url=ws_url)
+            if res.get("result", {}).get("result", {}).get("value"):
+                return True, "Updated open Gmail draft in-place"
+        except Exception:
+            pass
+
+    # One-shot path: open Gmail's direct compose URL with pre-filled fields
+    compose_url = (
+        "https://mail.google.com/mail/?view=cm&fs=1&tf=1"
+        f"&to={quote(to or '')}"
+        f"&su={quote(subject or '')}"
+        f"&body={quote(body or '')}"
+    )
+    ok, msg = await open_url_in_chrome(compose_url)
+    return ok, "Opened pre-filled Gmail draft" if ok else msg
+
+
 async def scan_page(goal: str = "") -> tuple[list[dict], dict]:
     empty_info = {"title": "", "url": "", "text": "", "scroll_pct": 0, "at_bottom": False}
-    ws_url, title, url = await _get_active_page_ws()
+    ws_url, title, url = await cdp.get_active_target()
     if not ws_url:
         return [], empty_info
 
     expr = f"({SCAN_JS_FN})({json.dumps(goal)})"
     try:
-        res = await _cdp_call(
-            ws_url,
+        res = await cdp.call(
             "Runtime.evaluate",
             {"expression": expr, "returnByValue": True},
+            ws_url=ws_url,
         )
         val = res.get("result", {}).get("result", {}).get("value")
         if not isinstance(val, dict):
@@ -327,7 +478,7 @@ async def scan_page(goal: str = "") -> tuple[list[dict], dict]:
 
 
 async def scroll_page(direction: str = "down") -> tuple[bool, str]:
-    ws_url, _, _ = await _get_active_page_ws()
+    ws_url, _, _ = await cdp.get_active_target()
     if not ws_url:
         return False, "No active Chrome CDP tab"
 
@@ -338,7 +489,7 @@ async def scroll_page(direction: str = "down") -> tuple[bool, str]:
       return Math.abs(window.scrollY - before) > 5;
     }})()"""
     try:
-        res = await _cdp_call(ws_url, "Runtime.evaluate", {"expression": js, "returnByValue": True})
+        res = await cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True}, ws_url=ws_url)
         moved = bool(res.get("result", {}).get("result", {}).get("value"))
         if not moved:
             return False, f"Already at {'top' if direction == 'up' else 'bottom'} of page"
@@ -348,7 +499,7 @@ async def scroll_page(direction: str = "down") -> tuple[bool, str]:
 
 
 async def click_page_element(el: dict) -> tuple[bool, str]:
-    ws_url, _, _ = await _get_active_page_ws()
+    ws_url, _, _ = await cdp.get_active_target()
     if not ws_url:
         return False, "No active Chrome CDP tab"
 
@@ -361,7 +512,7 @@ async def click_page_element(el: dict) -> tuple[bool, str]:
       return true;
     }})()"""
     try:
-        res = await _cdp_call(ws_url, "Runtime.evaluate", {"expression": js, "returnByValue": True})
+        res = await cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True}, ws_url=ws_url)
         ok = bool(res.get("result", {}).get("result", {}).get("value"))
         return ok, "CDP click" if ok else "Element disappeared from page"
     except Exception as e:
@@ -369,7 +520,7 @@ async def click_page_element(el: dict) -> tuple[bool, str]:
 
 
 async def type_page_element(el: dict, text: str, press_enter: bool = True) -> tuple[bool, str]:
-    ws_url, _, _ = await _get_active_page_ws()
+    ws_url, _, _ = await cdp.get_active_target()
     if not ws_url:
         return False, "No active Chrome CDP tab"
 
@@ -383,46 +534,40 @@ async def type_page_element(el: dict, text: str, press_enter: bool = True) -> tu
       if ('value' in el) {{
         el.value = '';
         el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      }} else if (el.getAttribute('contenteditable') === 'true') {{
+        el.innerText = '';
       }}
       return true;
     }})()"""
     try:
-        async with websockets.connect(ws_url, max_size=4_000_000) as ws:
-            async def send(cmd_id: int, method: str, params: dict):
-                await ws.send(json.dumps({"id": cmd_id, "method": method, "params": params}))
-                while True:
-                    data = json.loads(await asyncio.wait_for(ws.recv(), timeout=8.0))
-                    if data.get("id") == cmd_id:
-                        return data
+        r1 = await cdp.call("Runtime.evaluate", {"expression": focus_js, "returnByValue": True}, ws_url=ws_url)
+        if not r1.get("result", {}).get("result", {}).get("value"):
+            return False, "Input element disappeared"
 
-            r1 = await send(1, "Runtime.evaluate", {"expression": focus_js, "returnByValue": True})
-            if not r1.get("result", {}).get("result", {}).get("value"):
-                return False, "Input element disappeared"
-
-            await send(2, "Input.insertText", {"text": text})
-            if press_enter:
-                await send(
-                    3,
-                    "Input.dispatchKeyEvent",
-                    {
-                        "type": "keyDown",
-                        "key": "Enter",
-                        "code": "Enter",
-                        "windowsVirtualKeyCode": 13,
-                        "nativeVirtualKeyCode": 13,
-                    },
-                )
-                await send(
-                    4,
-                    "Input.dispatchKeyEvent",
-                    {
-                        "type": "keyUp",
-                        "key": "Enter",
-                        "code": "Enter",
-                        "windowsVirtualKeyCode": 13,
-                        "nativeVirtualKeyCode": 13,
-                    },
-                )
+        await cdp.call("Input.insertText", {"text": text}, ws_url=ws_url)
+        if press_enter:
+            await cdp.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyDown",
+                    "key": "Enter",
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                },
+                ws_url=ws_url,
+            )
+            await cdp.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": "keyUp",
+                    "key": "Enter",
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                },
+                ws_url=ws_url,
+            )
         return True, "CDP type + Enter" if press_enter else "CDP type"
     except Exception as e:
         return False, f"CDP type error: {e}"

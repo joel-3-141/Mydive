@@ -6,40 +6,60 @@ import httpx
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 MODEL_NAME = os.getenv("MYDIVE_MODEL", "gemma4:latest")
 
+_ollama_client = httpx.AsyncClient(timeout=90.0)
+
 RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {
             "type": "string",
-            "enum": ["click", "type", "scroll", "highlight", "open_url", "launch_app", "wait", "done", "none"],
+            "enum": [
+                "click",
+                "type",
+                "scroll",
+                "go_back",
+                "draft_email",
+                "highlight",
+                "open_url",
+                "launch_app",
+                "wait",
+                "done",
+                "none",
+            ],
         },
         "element_id": {"type": "integer"},
         "text": {"type": "string"},
+        "to": {"type": "string"},
+        "subject": {"type": "string"},
+        "body": {"type": "string"},
         "reason": {"type": "string"},
     },
-    "required": ["action", "element_id", "text", "reason"],
+    "required": ["action", "element_id", "text", "to", "subject", "body", "reason"],
 }
 
-SYSTEM_PROMPT = """You are MyDive, a multi-step local Linux desktop and browser assistant.
-You receive a user goal, completed steps, the current Chrome page + scroll position, matched/visible page text, and a numbered list of UI elements (including off-screen elements matching the goal).
-Choose ONLY the next single action. Return ONLY raw JSON with keys: action, element_id, text, reason.
+SYSTEM_PROMPT = """You are MyDive, a fast local Linux desktop and browser assistant.
+You receive a user goal, completed steps, current Chrome page + scroll position, page text, and numbered UI elements.
+Choose ONLY the next single action. Return ONLY raw JSON with keys: action, element_id, text, reason (plus to, subject, body ONLY when action is "draft_email").
 
 Actions:
-- "open_url": navigate Chrome directly to any website or search URL (full https:// URL in "text", element_id 0). Automatically opens Chrome if closed.
+- "draft_email": draft, write, compose, or revise/edit an email in Gmail in ONE step (element_id 0, text ""). Put recipient email/name in "to" (or "" if not given), clear subject in "subject", and complete well-formatted email body in "body". Works both to open a new draft AND to update an already-open Gmail draft.
+- "open_url": navigate Chrome directly to any website or search URL (full https:// URL in "text", element_id 0). Auto-launches Chrome if closed. NEVER call launch_app before open_url.
 - "launch_app": launch a local Ubuntu app ONLY from: vscode, chrome, firefox, terminal, files, settings, calculator, text editor (element_id 0).
-- "click": click a UI element from the list (MUST use a real element_id > 0; off-screen elements auto-scroll when clicked, text "").
-- "type": type text into a visible entry/input element (element_id > 0, put text in "text"; automatically presses Enter).
-- "scroll": scroll the current webpage ("text" is "down" or "up", element_id 0). NEVER scroll down if Scroll position says AT BOTTOM.
+- "click": click a UI element from the list (element_id > 0; off-screen elements auto-scroll, text "").
+- "type": type text into a visible entry/input element (element_id > 0, put text in "text"; presses Enter).
+- "scroll": scroll current webpage ("text" is "down" or "up", element_id 0). NEVER scroll down if AT BOTTOM.
+- "go_back": go back to previous browser page (element_id 0, text "").
 - "highlight": locate/point out an element when the user only asks to find or show it.
-- "wait": wait 2 seconds for a page to finish loading (element_id 0, text "").
-- "done": the user's FULL goal is completed OR you confirmed the requested item is not listed on the site. Put the exact price/answer or finding in "reason" (under 25 words).
+- "wait": wait briefly for loading (element_id 0, text "").
+- "done": the user's FULL goal is completed. Put the exact answer/price/finding in "reason" (under 25 words).
 - "none": impossible or no matching element exists (element_id 0, text "").
 
 Decision rules:
-- Check "Page text" FIRST. If the requested price or fact is already there, immediately return "done" with the exact answer in "reason".
-- PREFER clicking a matching product, "Buy (...)", or "Search" link over blind scrolling. Even links marked [offscreen] can be clicked directly.
-- NEVER repeat the same click on the same URL, and NEVER scroll down more than twice in a row without clicking a link or using open_url.
-- If a specific product model (e.g. an older discontinued model) is NOT present in the site's lineup or search results, return "done" and state what models/prices ARE shown instead of looping."""
+- Check "Page text" FIRST. If the requested price or fact is already there, immediately return "done".
+- When reporting product prices, ALWAYS report the full/outright price (e.g. ₹99,900 or $1,199), NEVER monthly EMI unless the user asked for EMI.
+- For email drafting or editing requests (e.g. "draft an email...", "make it shorter"), ALWAYS use "draft_email" in one step instead of clicking Compose/To/Body one by one.
+- PREFER clicking a matching product, "Buy (...)", or "Search" link over blind scrolling.
+- NEVER repeat the same click on the same URL, and NEVER scroll down more than twice in a row without clicking a link or using open_url."""
 
 
 def _parse_json(text: str) -> dict:
@@ -61,7 +81,7 @@ async def plan_action(
     compact_tree = (
         "\n".join(
             f"[{el['id']}] app={el['app']} | role={el['role']} | name={el['name']}"
-            for el in elements
+            for el in elements[:32]
         )
         if elements
         else "(no visible UI elements)"
@@ -81,7 +101,7 @@ async def plan_action(
     else:
         page_block = "(Chrome CDP not open yet)"
 
-    text_block = page_text if page_text else "(none)"
+    text_block = page_text[:1000] if page_text else "(none)"
 
     payload = {
         "model": MODEL_NAME,
@@ -89,7 +109,7 @@ async def plan_action(
         "think": False,
         "keep_alive": "15m",
         "format": RESPONSE_SCHEMA,
-        "options": {"temperature": 0, "num_predict": 220, "num_ctx": 4096},
+        "options": {"temperature": 0, "num_predict": 260, "num_ctx": 2048},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -106,18 +126,17 @@ async def plan_action(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            resp = await client.post(OLLAMA_URL, json=payload)
-            if resp.status_code == 404:
-                return {
-                    "action": "none",
-                    "element_id": 0,
-                    "text": "",
-                    "reason": f"Model '{MODEL_NAME}' not pulled in Ollama",
-                }
-            resp.raise_for_status()
-            content = resp.json()["message"]["content"]
-            return _parse_json(content)
+        resp = await _ollama_client.post(OLLAMA_URL, json=payload)
+        if resp.status_code == 404:
+            return {
+                "action": "none",
+                "element_id": 0,
+                "text": "",
+                "reason": f"Model '{MODEL_NAME}' not pulled in Ollama",
+            }
+        resp.raise_for_status()
+        content = resp.json()["message"]["content"]
+        return _parse_json(content)
     except httpx.ConnectError:
         return {
             "action": "none",

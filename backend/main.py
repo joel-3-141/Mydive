@@ -1,16 +1,21 @@
 import asyncio
 import json
+import re
+import time
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 import uvicorn
 
 from agent import MODEL_NAME, plan_action
 from browser import (
     click_page_element,
+    draft_email_in_chrome,
     ensure_chrome,
+    go_back_in_chrome,
     open_url_in_chrome,
     scan_page,
     scroll_page,
     type_page_element,
+    wait_for_settle,
 )
 from eyes import list_apps, scan_elements
 from hands import click_element, launch_app, type_text
@@ -23,6 +28,19 @@ active_task: dict | None = None
 agent_mode: str = "guide"
 task_gen: int = 0
 MAX_STEPS = 10
+
+# Always require explicit confirmation before irreversible actions, even in Act mode
+SENSITIVE_RE = re.compile(
+    r"\b(send|delete|remove|trash|pay|pay now|purchase|place order|checkout|buy now|confirm order|submit payment|unsubscribe)\b",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_click(spec: dict) -> bool:
+    if spec.get("action") != "click":
+        return False
+    name = spec.get("match", {}).get("name", "")
+    return bool(SENSITIVE_RE.search(name))
 
 
 async def send_to(target: str, payload: dict):
@@ -73,7 +91,7 @@ async def scan_all(
         scan_elements,
         app_filter=app_filter,
         query=query,
-        max_results=12 if page_els else 40,
+        max_results=10 if page_els else 40,
     )
 
     merged: list[dict] = []
@@ -83,15 +101,55 @@ async def scan_all(
     return merged, page_info
 
 
+async def settle_after(spec: dict, prev_url: str):
+    action = spec["action"]
+    if action in {"open_url", "draft_email", "go_back"}:
+        ms = await wait_for_settle(timeout=3.5, min_wait=0.25, prev_url=prev_url)
+        print(f"    [settle] {ms}ms")
+    elif action == "scroll":
+        await asyncio.sleep(0.2)
+    elif action == "launch_app":
+        if spec.get("text", "").strip().lower() in {"chrome", "google chrome", "browser"}:
+            await wait_for_settle(timeout=2.5, min_wait=0.2, prev_url=prev_url)
+        else:
+            await asyncio.sleep(1.2)
+    elif spec.get("match", {}).get("source") == "cdp":
+        ms = await wait_for_settle(timeout=2.5, min_wait=0.2, prev_url=prev_url)
+        print(f"    [settle] {ms}ms")
+    else:
+        await asyncio.sleep(0.45)
+
+
 async def execute_action(spec: dict) -> tuple[bool, str]:
     action = spec["action"]
+    t0 = time.perf_counter()
+
+    if action == "draft_email":
+        ok, method = await draft_email_in_chrome(
+            to=spec.get("to", ""),
+            subject=spec.get("subject", ""),
+            body=spec.get("body", ""),
+        )
+        ms = round((time.perf_counter() - t0) * 1000)
+        print(f"[*] draft_email -> {ok} ({method}) [{ms}ms]")
+        await send_to("overlay", {"action": "clear"})
+        await update_pill(method if ok else f"Draft failed: {method}")
+        return ok, f"draft_email subject={spec.get('subject', '')!r} -> {'OK' if ok else method}"
 
     if action == "open_url":
         ok, method = await open_url_in_chrome(spec["text"])
-        print(f"[*] open_url -> {ok} ({method})")
+        ms = round((time.perf_counter() - t0) * 1000)
+        print(f"[*] open_url -> {ok} ({method}) [{ms}ms]")
         await send_to("overlay", {"action": "clear"})
         await update_pill(f"Opened {spec['text']}" if ok else method)
         return ok, f"open_url {spec['text']} -> {'OK' if ok else method}"
+
+    if action == "go_back":
+        ok, method = await go_back_in_chrome()
+        print(f"[*] go_back -> {ok} ({method})")
+        await send_to("overlay", {"action": "clear"})
+        await update_pill("Went back" if ok else method)
+        return ok, f"go_back -> {'OK' if ok else method}"
 
     if action == "launch_app":
         if spec["text"].strip().lower() in {"chrome", "google chrome", "browser"}:
@@ -136,7 +194,8 @@ async def execute_action(spec: dict) -> tuple[bool, str]:
             ok, method = await type_page_element(match, spec["text"], press_enter=True)
         else:
             ok, method = await asyncio.to_thread(type_text, match, spec["text"])
-        print(f"[*] Type [{match['id']}] {match['name']} -> {ok} ({method})")
+        ms = round((time.perf_counter() - t0) * 1000)
+        print(f"[*] Type [{match['id']}] {match['name']} -> {ok} ({method}) [{ms}ms]")
         done_msg = f"Typed into {match['name']}" if ok else f"Type failed: {method}"
         summary = f"type '{spec['text']}' into {match['name']} -> {'OK' if ok else method}"
     else:
@@ -144,14 +203,58 @@ async def execute_action(spec: dict) -> tuple[bool, str]:
             ok, method = await click_page_element(match)
         else:
             ok, method = await asyncio.to_thread(click_element, match)
-        print(f"[*] Click [{match['id']}] {match['name']} -> {ok} ({method})")
+        ms = round((time.perf_counter() - t0) * 1000)
+        print(f"[*] Click [{match['id']}] {match['name']} -> {ok} ({method}) [{ms}ms]")
         done_msg = f"Clicked {match['name']}" if ok else f"Click failed: {method}"
         summary = f"click '{match['name']}' -> {'OK' if ok else method}"
 
     await update_pill(done_msg)
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.2)
     await send_to("overlay", {"action": "clear"})
     return ok, summary
+
+
+async def pause_for_confirmation(step: int, spec: dict, safety_lock: bool = False):
+    global pending_action
+    pending_action = spec
+    action = spec["action"]
+    prefix = "⚠️ Safety Lock: " if safety_lock else f"[{step}] "
+    color = "#ef4444" if safety_lock else "#f59e0b"
+
+    if action in {"open_url", "launch_app", "scroll", "go_back", "draft_email"}:
+        if action == "open_url":
+            tag = f"{prefix}Open {spec['text']}?"
+        elif action == "launch_app":
+            tag = f"{prefix}Launch {spec['text']}?"
+        elif action == "go_back":
+            tag = f"{prefix}Go back?"
+        elif action == "draft_email":
+            subj = spec.get("subject") or "Email draft"
+            tag = f"{prefix}Draft '{subj}'?"
+        else:
+            tag = f"{prefix}Scroll {spec['text']}?"
+        await send_to("overlay", {"action": "clear"})
+        await update_pill(tag)
+        return
+
+    match = spec["match"]
+    tag = (
+        f"{prefix}Type '{spec['text']}' in {match['name']}?"
+        if action == "type"
+        else f"{prefix}Click '{match['name']}'?"
+    )
+    if match.get("offscreen"):
+        shapes = [{"type": "label", "x": 140, "y": 84, "text": tag}]
+    else:
+        x, y, w, h = match["x"], match["y"], match["w"], match["h"]
+        label_y = y + h + 4 if y < 34 else y - 32
+        shapes = [
+            {"type": "box", "x": x, "y": y, "w": w, "h": h, "color": color},
+            {"type": "circle", "x": match["cx"], "y": match["cy"], "r": 12, "color": color},
+            {"type": "label", "x": x, "y": label_y, "text": tag},
+        ]
+    await send_to("overlay", {"action": "draw", "shapes": shapes})
+    await update_pill(tag)
 
 
 async def run_task_loop(my_gen: int):
@@ -166,23 +269,21 @@ async def run_task_loop(my_gen: int):
             return
 
         await update_pill(f"Step {step}: Thinking...")
+        t_scan = time.perf_counter()
         elements, page_info = await scan_all(goal=active_task["instruction"])
+        scan_ms = round((time.perf_counter() - t_scan) * 1000)
         if my_gen != task_gen:
             return
         last_elements = elements
 
-        preview = page_info.get("text", "").replace("\n", " // ")[:160]
-        print(
-            f"[scan step {step}] {len(elements)} els | url={page_info.get('url')!r} "
-            f"| scroll={page_info.get('scroll_pct')}% | text={preview!r}"
-        )
-
+        t_llm = time.perf_counter()
         plan = await plan_action(
             active_task["instruction"],
             elements,
             active_task["history"],
             page_info,
         )
+        llm_ms = round((time.perf_counter() - t_llm) * 1000)
         if my_gen != task_gen or active_task is None:
             return
 
@@ -193,7 +294,10 @@ async def run_task_loop(my_gen: int):
             target_id = 0
         value = str(plan.get("text", "")).strip()
         reason = plan.get("reason", "")
-        print(f"[AI step {step}] {action} id={target_id} text={value!r} | {reason}")
+        print(
+            f"[step {step} | scan={scan_ms}ms llm={llm_ms}ms | els={len(elements)} url={page_info.get('url')!r}]\n"
+            f"  [AI] {action} id={target_id} text={value!r} | {reason}"
+        )
 
         if action == "done":
             active_task = None
@@ -219,15 +323,29 @@ async def run_task_loop(my_gen: int):
             return
 
         if action == "wait":
-            active_task["history"].append("wait 2s -> OK")
+            active_task["history"].append("wait -> OK")
             active_task["step"] += 1
             await update_pill(f"Step {step}: Waiting for page...")
-            await asyncio.sleep(2.5)
+            await wait_for_settle(timeout=2.5, min_wait=0.5, prev_url=page_info.get("url", ""))
             continue
 
         spec: dict | None = None
-        if action == "scroll":
+        if action == "draft_email":
+            to_v = str(plan.get("to", "")).strip()
+            sub_v = str(plan.get("subject", "")).strip()
+            body_v = str(plan.get("body", "")).strip()
+            if not (to_v or sub_v or body_v) and value:
+                m_to = re.search(r"^to:\s*(.+)$", value, re.I | re.M)
+                m_sub = re.search(r"^subject:\s*(.+)$", value, re.I | re.M)
+                m_body = re.search(r"^body:\s*(.+)$", value, re.I | re.S | re.M)
+                to_v = m_to.group(1).strip() if m_to else ""
+                sub_v = m_sub.group(1).strip() if m_sub else ""
+                body_v = m_body.group(1).strip() if m_body else value
+            spec = {"action": "draft_email", "to": to_v, "subject": sub_v, "body": body_v}
+        elif action == "scroll":
             spec = {"action": "scroll", "text": value or "down"}
+        elif action == "go_back":
+            spec = {"action": "go_back", "text": ""}
         elif action in {"open_url", "launch_app"} and value:
             spec = {"action": action, "text": value}
         else:
@@ -258,6 +376,12 @@ async def run_task_loop(my_gen: int):
 
             spec = {"action": action, "match": match, "text": value}
 
+        # Sensitive-action Safety Lock overrides Act mode
+        if is_sensitive_click(spec):
+            print(f"[!] Safety Lock paused before sensitive click: {spec['match']['name']!r}")
+            await pause_for_confirmation(step, spec, safety_lock=True)
+            return
+
         if active_task["auto_act"]:
             url_now = page_info.get("url", "")
             sig = (action, spec["match"]["name"] if "match" in spec else spec.get("text", ""), url_now)
@@ -270,49 +394,28 @@ async def run_task_loop(my_gen: int):
                 continue
             active_task["last_sig"] = sig
 
-            _, summary = await execute_action(spec)
+            ok, summary = await execute_action(spec)
             if my_gen != task_gen or active_task is None:
                 return
             active_task["history"].append(summary)
             active_task["step"] += 1
-            if action in {"open_url", "launch_app"}:
-                settle = 3.5
-            elif action == "scroll":
-                settle = 0.8
-            else:
-                settle = 2.0
-            await asyncio.sleep(settle)
+
+            # One-shot finish for email drafting unless user explicitly asked to send it
+            if action == "draft_email" and ok and not re.search(r"\bsend\b", active_task["instruction"], re.I):
+                await settle_after(spec, url_now)
+                active_task = None
+                banner = "Draft ready in Gmail — ask for edits or say 'click send'"
+                await send_to(
+                    "overlay",
+                    {"action": "draw", "shapes": [{"type": "label", "x": 140, "y": 84, "text": f"MyDive: {banner}"}]},
+                )
+                await update_pill(banner)
+                return
+
+            await settle_after(spec, url_now)
             continue
 
-        pending_action = spec
-        if action in {"open_url", "launch_app", "scroll"}:
-            if action == "open_url":
-                tag = f"[{step}] Open {value}?"
-            elif action == "launch_app":
-                tag = f"[{step}] Launch {value}?"
-            else:
-                tag = f"[{step}] Scroll {spec['text']}?"
-            await send_to("overlay", {"action": "clear"})
-            await update_pill(tag)
-        else:
-            match = spec["match"]
-            tag = (
-                f"[{step}] Type '{value}' in {match['name']}?"
-                if action == "type"
-                else f"[{step}] Click {match['name']}?"
-            )
-            if match.get("offscreen"):
-                shapes = [{"type": "label", "x": 140, "y": 84, "text": tag}]
-            else:
-                x, y, w, h = match["x"], match["y"], match["w"], match["h"]
-                label_y = y + h + 4 if y < 34 else y - 32
-                shapes = [
-                    {"type": "box", "x": x, "y": y, "w": w, "h": h, "color": "#f59e0b"},
-                    {"type": "circle", "x": match["cx"], "y": match["cy"], "r": 12, "color": "#f59e0b"},
-                    {"type": "label", "x": x, "y": label_y, "text": tag},
-                ]
-            await send_to("overlay", {"action": "draw", "shapes": shapes})
-            await update_pill(tag)
+        await pause_for_confirmation(step, spec, safety_lock=False)
         return
 
 
@@ -324,16 +427,21 @@ async def confirm_pending(my_gen: int):
         await update_pill("Ready")
         return
 
+    _, page_info = await scan_page()
+    prev_url = page_info.get("url", "")
     await update_pill("Executing...")
-    _, summary = await execute_action(spec)
+    ok, summary = await execute_action(spec)
     if my_gen != task_gen:
         return
 
     if active_task is not None:
         active_task["history"].append(summary)
         active_task["step"] += 1
-        settle = 3.5 if spec["action"] in {"open_url", "launch_app"} else 1.8
-        await asyncio.sleep(settle)
+        await settle_after(spec, prev_url)
+        if spec["action"] == "draft_email" and ok and not re.search(r"\bsend\b", active_task["instruction"], re.I):
+            active_task = None
+            await update_pill("Draft ready in Gmail")
+            return
         if my_gen == task_gen:
             await run_task_loop(my_gen)
 
